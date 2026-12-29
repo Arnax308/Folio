@@ -1,6 +1,11 @@
 package app.folio.reader
 
 import android.content.Intent
+import android.graphics.Rect
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +19,39 @@ class MainActivity : TauriActivity() {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     if (savedInstanceState == null) receive(intent)
+  }
+
+  /**
+   * Selecting text in a book: Folio shows its own bar (highlight, define, explain, copy), so Android's
+   * floating Copy / Select all / Share menu would only cover it. Empty that menu for read-only text,
+   * keeping the selection and its handles. Text you can edit (the notebook, the editor) keeps the
+   * menu: there it has Paste and Cut.
+   */
+  override fun onWindowStartingActionMode(callback: ActionMode.Callback, type: Int): ActionMode? {
+    if (type != ActionMode.TYPE_FLOATING) return super.onWindowStartingActionMode(callback, type)
+    val quiet = object : ActionMode.Callback2() {
+      private fun tidy(menu: Menu) {
+        val editable = menu.findItem(android.R.id.paste) != null || menu.findItem(android.R.id.cut) != null
+        if (!editable) menu.clear()
+      }
+      override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+        val ok = callback.onCreateActionMode(mode, menu)
+        tidy(menu)
+        return ok
+      }
+      override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+        val changed = callback.onPrepareActionMode(mode, menu)
+        tidy(menu)
+        return changed
+      }
+      override fun onActionItemClicked(mode: ActionMode, item: MenuItem) = callback.onActionItemClicked(mode, item)
+      override fun onDestroyActionMode(mode: ActionMode) = callback.onDestroyActionMode(mode)
+      override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+        if (callback is ActionMode.Callback2) callback.onGetContentRect(mode, view, outRect)
+        else super.onGetContentRect(mode, view, outRect)
+      }
+    }
+    return super.onWindowStartingActionMode(quiet, type)
   }
 
   // Folio is singleTask: "Open with" while it's already running arrives here.

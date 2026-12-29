@@ -3,14 +3,18 @@ import { createPortal } from 'react-dom';
 import { ArrowLeft, ArrowUpRight, Globe, X } from 'lucide-react';
 import { cleanWord, lookup, wikipedia, type Entry, type Pos, type WikiSummary } from '../../lib/dictionary';
 import { openExternal } from '../../lib/desktop';
+import { openExplain, type ExplainRequest } from './Explain';
+import { Sparkles } from 'lucide-react';
 
 /* A tiny store, so any reader (or the command palette) can open the dictionary card. */
-type Req = { word: string; anchor: DOMRect | null; n: number };
+type Source = Omit<ExplainRequest, 'passage' | 'ask'>;
+type Req = { word: string; anchor: DOMRect | null; source?: Source; n: number };
 let req: Req | null = null;
 let seq = 0;
 const listeners = new Set<(r: Req | null) => void>();
-export function openDictionary(word: string, anchor: DOMRect | null = null) {
-  req = { word: cleanWord(word), anchor, n: ++seq };
+/** `source`: the document the word is in (lets the card offer to ask the AI about it in context). */
+export function openDictionary(word: string, anchor: DOMRect | null = null, source?: Source) {
+  req = { word: cleanWord(word), anchor, source, n: ++seq };
   listeners.forEach((l) => l(req));
 }
 const close = () => {
@@ -24,13 +28,13 @@ export function DictionaryHost() {
     listeners.add(setR);
     return () => void listeners.delete(setR);
   }, []);
-  return r ? <DictionaryCard key={r.n} word={r.word} anchor={r.anchor} /> : null;
+  return r ? <DictionaryCard key={r.n} word={r.word} anchor={r.anchor} source={r.source} /> : null;
 }
 
 const POS_LABEL: Record<Pos, string> = { noun: 'noun', verb: 'verb', adj: 'adjective', adv: 'adverb' };
 const SHOWN = 3;
 
-function DictionaryCard({ word: first, anchor }: { word: string; anchor: DOMRect | null }) {
+function DictionaryCard({ word: first, anchor, source }: { word: string; anchor: DOMRect | null; source?: Source }) {
   const ref = useRef<HTMLDivElement>(null);
   const [trail, setTrail] = useState<string[]>([first]); // words looked up from this card, for "back"
   const word = trail[trail.length - 1];
@@ -176,11 +180,24 @@ function DictionaryCard({ word: first, anchor }: { word: string; anchor: DOMRect
         )}
       </div>
 
-      {entries !== null && (wiki === null || wiki === 'loading') && (
+      {entries !== null && (wiki === null || wiki === 'loading' || source) && (
         <div className="dict-foot">
-          <button className={'btn btn-quiet dict-wiki-btn' + (wiki === 'loading' ? ' busy' : '')} onClick={loadWiki} disabled={wiki === 'loading'}>
-            <Globe size={14} /> {wiki === 'loading' ? 'Looking it up…' : notFound ? 'Look it up on Wikipedia' : 'Wikipedia'}
-          </button>
+          {(wiki === null || wiki === 'loading') && (
+            <button className={'btn btn-quiet dict-wiki-btn' + (wiki === 'loading' ? ' busy' : '')} onClick={loadWiki} disabled={wiki === 'loading'}>
+              <Globe size={14} /> {wiki === 'loading' ? 'Looking it up…' : 'Wikipedia'}
+            </button>
+          )}
+          {source && (
+            <button
+              className="btn btn-quiet dict-wiki-btn"
+              onClick={() => {
+                close();
+                openExplain({ ...source, passage: word, ask: `What does “${word}” mean here, in this passage?` });
+              }}
+            >
+              <Sparkles size={14} /> Ask AI
+            </button>
+          )}
           <span className="dict-src">WordNet · offline</span>
         </div>
       )}

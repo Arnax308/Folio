@@ -65,31 +65,45 @@ export function pointToNorm(cx: number, cy: number, outer: DOMRect, rot: number,
   return { x: x / W, y: y / H };
 }
 
-/** Merge rects that sit on the same line and touch / overlap. */
+/**
+ * Turn the rectangles of a selection into tidy bands, one per line. Scanned books have a separate
+ * box for every word, of slightly different heights and with gaps between them, so: group the boxes
+ * into lines, join boxes on a line that are a word space or so apart, and give the whole line one
+ * height (the middle of the boxes' heights, centred on the line), so it reads like a marker stroke.
+ */
 export function mergeRects(rects: NRect[]): NRect[] {
   const rs = rects
     .filter((r) => r.w > 0.001 && r.h > 0.001 && r.h < 0.2 && r.w < 0.98)
-    .sort((a, b) => a.y - b.y || a.x - b.x);
-  const out: NRect[] = [];
+    .sort((a, b) => a.y + a.h / 2 - (b.y + b.h / 2));
+  // lines: boxes whose vertical middles are close
+  const lines: NRect[][] = [];
   for (const r of rs) {
-    const last = out[out.length - 1];
-    if (last) {
-      const overlapY = Math.min(last.y + last.h, r.y + r.h) - Math.max(last.y, r.y);
-      const sameLine = overlapY > Math.min(last.h, r.h) * 0.5;
-      const gap = r.x - (last.x + last.w);
-      if (sameLine && gap < 0.015 && r.x + r.w > last.x - 0.005) {
-        const x = Math.min(last.x, r.x);
-        const y = Math.min(last.y, r.y);
-        last.w = Math.max(last.x + last.w, r.x + r.w) - x;
-        last.h = Math.max(last.y + last.h, r.y + r.h) - y;
-        last.x = x;
-        last.y = y;
+    const mid = r.y + r.h / 2;
+    const line = lines.find((l) => {
+      const lm = l.reduce((s, b) => s + b.y + b.h / 2, 0) / l.length;
+      const lh = l.reduce((s, b) => s + b.h, 0) / l.length;
+      return Math.abs(mid - lm) < Math.min(lh, r.h) * 0.5;
+    });
+    if (line) line.push(r);
+    else lines.push([r]);
+  }
+  const out: NRect[] = [];
+  for (const line of lines) {
+    const hs = line.map((b) => b.h).sort((a, b) => a - b);
+    const h = hs[Math.floor(hs.length / 2)];
+    const mid = line.reduce((s, b) => s + b.y + b.h / 2, 0) / line.length;
+    const gapMax = Math.max(0.03, h * 1.6); // about a word space and a half
+    let cur: NRect | null = null;
+    for (const b of line.sort((a, c) => a.x - c.x)) {
+      if (cur && b.x - (cur.x + cur.w) < gapMax) {
+        cur.w = Math.max(cur.x + cur.w, b.x + b.w) - cur.x;
         continue;
       }
+      cur = { x: b.x, y: mid - h / 2, w: b.w, h };
+      out.push(cur);
     }
-    out.push({ ...r });
   }
-  return out;
+  return out.sort((a, b) => a.y - b.y || a.x - b.x);
 }
 
 /** CSS transform for the inner (unrotated) page surface inside its rotated box. */

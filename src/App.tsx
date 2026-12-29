@@ -6,11 +6,10 @@ import MdEditor from './components/md/MdEditor';
 import { Toasts } from './components/ui/ui';
 import { CommandPalette } from './components/ui/CommandPalette';
 import { DictionaryHost } from './components/ui/Dictionary';
+import { ExplainHost } from './components/ui/Explain';
 import { TitleBar } from './components/ui/TitleBar';
 import { useApplyTheme } from './lib/settings';
 import { importFiles } from './lib/importer';
-import { listDocs } from './lib/db';
-import { resumeConversions } from './lib/convert/job';
 import { isDesktop, onOpenRequest, takePendingFiles } from './lib/desktop';
 
 export type Route =
@@ -40,11 +39,6 @@ export default function App() {
 
   const go = useCallback((r: Route) => {
     location.hash = r.view === 'library' ? '' : `/${r.view}/${r.id}`;
-  }, []);
-
-  // Carry on with reading editions that were being made when Folio was last closed.
-  useEffect(() => {
-    listDocs().then((docs) => resumeConversions(docs.filter((d) => d.kind === 'pdf').map((d) => d.id)));
   }, []);
 
   // Development only: lets automated checks import a file without the file picker.
@@ -96,6 +90,7 @@ export default function App() {
       </div>
       <CommandPalette go={go} route={route} />
       <DictionaryHost />
+      <ExplainHost />
       <Toasts />
     </div>
   );

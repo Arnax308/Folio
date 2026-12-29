@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { BookA, Copy, Download, FileDown, FilePlus, Highlighter, MessageSquare, NotebookPen, Trash, X } from 'lucide-react';
+import { BookA, Sparkles, Copy, Download, FileDown, FilePlus, Highlighter, MessageSquare, NotebookPen, Trash, X } from 'lucide-react';
 import { HIGHLIGHT_COLORS, type Annotation, type HighlightColor } from '../../lib/types';
 import { timeAgo } from '../ui/ui';
 
@@ -10,6 +10,7 @@ export function SelectionToolbar({
   onNote,
   onCopy,
   onDefine,
+  onExplain,
   onQuote,
   lastColor,
   below = false,
@@ -22,6 +23,8 @@ export function SelectionToolbar({
   onCopy: () => void;
   /** Look the selected word up in the dictionary (only offered for a word or short phrase). */
   onDefine?: () => void;
+  /** Ask the AI to explain the passage. */
+  onExplain?: () => void;
   /** Copy the passage into the notebook open beside the book. */
   onQuote?: () => void;
   lastColor: HighlightColor;
@@ -50,6 +53,11 @@ export function SelectionToolbar({
       {onQuote && (
         <button className="sel-btn" onClick={onQuote} data-tip="Quote it in your notebook">
           <NotebookPen size={15} /> Quote
+        </button>
+      )}
+      {onExplain && (
+        <button className="sel-btn" onClick={onExplain} data-tip="Explain it simply (AI)">
+          <Sparkles size={15} /> Explain
         </button>
       )}
       {onDefine && (

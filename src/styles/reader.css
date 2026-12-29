@@ -1391,10 +1391,6 @@
 .inking .link-layer {
   pointer-events: none;
 }
-.inking-now,
-.inking-now * {
-  user-select: none !important;
-}
 
 .ink-bar {
   position: absolute;
@@ -1753,4 +1749,34 @@
   .ink-bar {
     left: 50%;
   }
+}
+
+/* the stroke being drawn (a low-latency canvas laid over the page) */
+.ink-live {
+  position: fixed;
+  z-index: 30;
+  pointer-events: none;
+}
+.ink-live.marker {
+  opacity: 0.5;
+  mix-blend-mode: multiply;
+}
+.ink-live.marker.night {
+  opacity: 0.4;
+  mix-blend-mode: screen;
+}
+.ink-live.night:not(.marker) {
+  filter: invert(0.9) hue-rotate(180deg);
+}
+
+/* pen mode's text tools (Select, and the highlighter over text): the text can be selected again */
+.inking.ink-text .textLayer {
+  pointer-events: auto;
+  user-select: text;
+}
+.inking.ink-text .page {
+  cursor: text;
+}
+.inking.ink-hl .textLayer ::selection {
+  background: color-mix(in srgb, var(--hl-sel) 60%, transparent);
 }

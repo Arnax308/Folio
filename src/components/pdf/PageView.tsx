@@ -1,5 +1,5 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import { getPage, pdfjs, rotationTransform, type PDFDoc } from '../../lib/pdf';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { getPage, mergeRects, pdfjs, rotationTransform, type PDFDoc } from '../../lib/pdf';
 import { PRIORITY, toolsFor } from '../../lib/renderQueue';
 import { getLinks, type PdfLink } from '../../lib/references';
 import type { Highlight, InkStroke, NRect } from '../../lib/types';
@@ -101,7 +101,9 @@ function InkLayer({ strokes, tool, ar }: { strokes: InkStroke[]; tool: 'pen' | '
   );
 }
 
-function PageViewImpl({ doc, num, size, scale, rotation, visible, highlights, activeId, flashId, search, bookmarked, ink = NO_INK, crop, onLink }: Props) {
+function PageViewImpl({ doc, num, size, scale, rotation, visible, highlights: saved, activeId, flashId, search, bookmarked, ink = NO_INK, crop, onLink }: Props) {
+  // highlights made before 1.1.1 were saved word by word: draw them as tidy lines too
+  const highlights = useMemo(() => saved.map((h) => ({ ...h, rects: mergeRects(h.rects) })), [saved]);
   const [links, setLinks] = useState<PdfLink[]>([]);
   useEffect(() => {
     if (!visible || !onLink) return;

@@ -1,9 +1,14 @@
 import { useEffect, useRef, type RefObject } from 'react';
 import { pointToNorm } from './pdf';
-import type { InkStroke, InkTool } from './types';
+import type { HighlightColor, InkStroke, InkTool } from './types';
 
 /* ------------------------------- Tools -------------------------------- */
-export type InkMode = InkTool | 'eraser';
+/**
+ * select: drag (or tap a word) to select text, then the usual bar appears.
+ * marker: the highlighter. Over text it makes an ordinary highlight (the same as selecting with a finger
+ *         and picking a colour); where a page has no text (a picture, a scan without OCR) it draws.
+ */
+export type InkMode = InkTool | 'eraser' | 'select';
 export interface InkSettings {
   mode: InkMode;
   pen: { color: string; size: number };
@@ -11,7 +16,10 @@ export interface InkSettings {
 }
 
 export const PEN_COLORS = ['#1d1f24', '#2457c5', '#c8322f', '#1f7a4c'];
-export const MARKER_COLORS = ['#ffd84a', '#86e3a8', '#ff9cc2', '#85c8ff'];
+/** The highlighter's colours are the highlight colours. */
+export const MARKER_COLORS = ['#ffd84a', '#86e3a8', '#85c8ff', '#ff9cc2', '#bda4ff'];
+const MARKER_IDS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink', 'purple'];
+export const markerColorId = (hex: string): HighlightColor => MARKER_IDS[MARKER_COLORS.indexOf(hex)] ?? 'yellow';
 /** Stroke widths as a fraction of the page width: fine, medium, bold. */
 export const SIZES: Record<InkTool, number[]> = {
   pen: [0.0014, 0.0024, 0.004],
@@ -85,15 +93,62 @@ interface InkHandlers {
   strokesOn: (page: number) => InkStroke[];
   onStroke: (s: InkStroke) => void;
   onErase: (ids: string[]) => void;
+  /** Text was selected with the Select tool (show the bar), or swept with the highlighter (highlight it). */
+  onText: (kind: 'select' | 'highlight', color: HighlightColor) => void;
 }
 
-const UI = 'button, input, textarea, select, a, .popover, .hl-popover, .sel-toolbar, .ref-card, .notes-peek, .side-panel, .ink-bar, .turn-edge, .spread-nav';
+/* ----------------------------- Text tools ----------------------------- */
+type Caret = { node: Text; offset: number };
+
+/** The place in the page's text under a point: exact when the point is on a word, else the nearest word on that line. */
+function caretAt(x: number, y: number, pageEl: HTMLElement): Caret | null {
+  const layer = pageEl.querySelector<HTMLElement>('.textLayer');
+  if (!layer) return null;
+  const r = document.caretRangeFromPoint?.(x, y);
+  if (r && r.startContainer.nodeType === Node.TEXT_NODE && layer.contains(r.startContainer)) return { node: r.startContainer as Text, offset: r.startOffset };
+  let best: { tn: Text; b: DOMRect } | null = null;
+  let bd = Infinity;
+  for (const sp of layer.querySelectorAll('span')) {
+    const tn = sp.firstChild;
+    if (!tn || tn.nodeType !== Node.TEXT_NODE || !(tn as Text).data.trim()) continue;
+    const b = sp.getBoundingClientRect();
+    const dy = y < b.top ? b.top - y : y > b.bottom ? y - b.bottom : 0;
+    const dx = x < b.left ? b.left - x : x > b.right ? x - b.right : 0;
+    const d = dy * 4 + dx; // a different line is much further away than a word along the same line
+    if (d < bd) {
+      bd = d;
+      best = { tn: tn as Text, b };
+    }
+  }
+  if (!best || bd > 80) return null;
+  const f = Math.min(1, Math.max(0, (x - best.b.left) / Math.max(1, best.b.width)));
+  return { node: best.tn, offset: Math.round(f * best.tn.data.length) };
+}
+
+/** The word around a caret (a tap selects a word). */
+function wordAt(c: Caret): [number, number] {
+  const s = c.node.data;
+  let a = Math.min(c.offset, s.length);
+  let b = a;
+  const isW = (ch: string) => /[\p{L}\p{N}'’-]/u.test(ch);
+  if (a < s.length && !isW(s[a]) && a > 0 && isW(s[a - 1])) a = b = a - 1;
+  while (a > 0 && isW(s[a - 1])) a--;
+  while (b < s.length && isW(s[b])) b++;
+  return a < b ? [a, b] : [Math.max(0, c.offset - 1), Math.min(s.length, c.offset + 1)];
+}
+
+const UI ='button, input, textarea, select, a, .popover, .hl-popover, .sel-toolbar, .ref-card, .notes-peek, .side-panel, .ink-bar, .turn-edge, .spread-nav';
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 let nextId = 0;
 
 /**
  * Pen mode: draw on pages with a mouse, stylus or finger. A stylus's eraser end (or its side button)
  * erases. Once a stylus has been used, a finger moves the page instead of drawing, and the palm is ignored.
+ *
+ * Speed matters with a stylus: while drawing, the stroke goes onto a low-latency canvas laid over the
+ * page (only the new bit of line is drawn for each movement, nothing is laid out again), fed by the
+ * stylus's raw, high-rate input where the browser offers it. When the pen lifts, the finished stroke
+ * is saved and drawn as part of the page.
  */
 export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, handlers: InkHandlers) {
   const h = useRef(handlers);
@@ -112,17 +167,26 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
       ar: number;
       pts: number[];
       erase: boolean;
-      path: SVGPathElement | null;
       erased: Set<string>;
       mode: InkTool;
       color: string;
       width: number;
+      // the live stroke: a canvas over the page, the last point and the middle of the last segment
+      canvas: HTMLCanvasElement | null;
+      ctx: CanvasRenderingContext2D | null;
+      last: [number, number];
+      mid: [number, number];
+      // the Select tool, or the highlighter over text: where the text selection started
+      text: { kind: 'select' | 'highlight'; anchor: Caret; pageEl: HTMLElement; x0: number; y0: number; moved: boolean } | null;
     };
     let cur: Cur | null = null;
     const touches = new Set<number>();
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const raw = 'onpointerrawupdate' in window;
+    const moveEvent = (raw ? 'pointerrawupdate' : 'pointermove') as 'pointermove';
 
-    const at = (c: Cur, e: PointerEvent): [number, number] => {
-      const p = pointToNorm(e.clientX, e.clientY, c.box, c.rot, c.W, c.H);
+    const at = (c: Cur, x: number, y: number): [number, number] => {
+      const p = pointToNorm(x, y, c.box, c.rot, c.W, c.H);
       return [clamp01(p.x), clamp01(p.y)];
     };
 
@@ -136,10 +200,49 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
       h.current.onErase(hit);
     };
 
+    /** A canvas over the visible part of the page, for the stroke being drawn. */
+    const liveCanvas = (c: Cur, pageEl: HTMLElement) => {
+      const pr = pageEl.getBoundingClientRect();
+      const vr = el.getBoundingClientRect();
+      const left = Math.max(pr.left, vr.left);
+      const top = Math.max(pr.top, vr.top);
+      const w = Math.min(pr.right, vr.right) - left;
+      const hgt = Math.min(pr.bottom, vr.bottom) - top;
+      if (w <= 0 || hgt <= 0) return;
+      const canvas = document.createElement('canvas');
+      canvas.className = 'ink-live' + (c.mode === 'marker' ? ' marker' : '') + (pageEl.closest('.filter-night') ? ' night' : '');
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(hgt * dpr);
+      Object.assign(canvas.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: hgt + 'px' });
+      document.body.append(canvas);
+      const ctx = canvas.getContext('2d', { desynchronized: true }) as CanvasRenderingContext2D | null;
+      if (!ctx) return canvas.remove();
+      ctx.scale(dpr, dpr);
+      ctx.translate(-left, -top);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = c.color;
+      ctx.lineWidth = Math.max(0.75, c.width * c.W);
+      c.canvas = canvas;
+      c.ctx = ctx;
+    };
+
+    /** Draw just the new bit of line: a curve from the middle of the last segment to the middle of this one. */
+    const extend = (c: Cur, x: number, y: number) => {
+      const ctx = c.ctx;
+      if (!ctx) return;
+      const mid: [number, number] = [(c.last[0] + x) / 2, (c.last[1] + y) / 2];
+      ctx.beginPath();
+      ctx.moveTo(c.mid[0], c.mid[1]);
+      ctx.quadraticCurveTo(c.last[0], c.last[1], mid[0], mid[1]);
+      ctx.stroke();
+      c.last = [x, y];
+      c.mid = mid;
+    };
+
     const cancel = () => {
-      cur?.path?.remove();
+      cur?.canvas?.remove();
       cur = null;
-      document.documentElement.classList.remove('inking-now');
     };
 
     const down = (e: PointerEvent) => {
@@ -162,7 +265,6 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
       if (!surface) return;
       e.preventDefault();
       e.stopPropagation();
-      window.getSelection()?.removeAllRanges();
 
       const s = h.current.settings();
       // the stylus's eraser end, or its barrel button held down
@@ -180,53 +282,63 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
         ar: H / W,
         pts: [],
         erase,
-        path: null,
         erased: new Set(),
         mode,
         color: s[mode].color,
         width: SIZES[mode][s[mode].size] ?? SIZES[mode][1],
+        canvas: null,
+        ctx: null,
+        last: [e.clientX, e.clientY],
+        mid: [e.clientX, e.clientY],
+        text: null,
       };
-      cur = c;
-      const [x, y] = at(c, e);
-      if (erase) {
-        eraseAt(c, x, y);
-      } else {
-        c.pts.push(x, y);
-        const svg = surface.querySelector<SVGSVGElement>(mode === 'marker' ? '.ink-markers' : '.ink-pens');
-        if (svg) {
-          const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          p.setAttribute('stroke', c.color);
-          p.setAttribute('stroke-width', String(c.width * VB));
-          p.setAttribute('d', strokePath(c.pts, c.ar));
-          svg.append(p);
-          c.path = p;
-        }
+      // Select, or the highlighter over text: select text from here as the pointer moves
+      if (!erase && (s.mode === 'select' || s.mode === 'marker')) {
+        const anchor = caretAt(e.clientX, e.clientY, pageEl);
+        if (anchor) c.text = { kind: s.mode === 'select' ? 'select' : 'highlight', anchor, pageEl, x0: e.clientX, y0: e.clientY, moved: false };
+        else if (s.mode === 'select') return; // nothing to select here
       }
+      cur = c;
       try {
         el.setPointerCapture(e.pointerId);
       } catch {
         /* ignore */
       }
-      document.documentElement.classList.add('inking-now');
+      if (c.text) {
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
+      const [x, y] = at(c, e.clientX, e.clientY);
+      if (erase) return eraseAt(c, x, y);
+      c.pts.push(x, y);
+      liveCanvas(c, pageEl);
+      extend(c, e.clientX + 0.01, e.clientY); // a dot, in case the pen lifts without moving
     };
 
     const move = (e: PointerEvent) => {
       const c = cur;
       if (!c || e.pointerId !== c.pointer) return;
-      e.preventDefault();
-      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+      const t = c.text;
+      if (t) {
+        if (!t.moved && Math.hypot(e.clientX - t.x0, e.clientY - t.y0) < 6) return;
+        t.moved = true;
+        const to = caretAt(e.clientX, e.clientY, t.pageEl);
+        if (to) window.getSelection()?.setBaseAndExtent(t.anchor.node, t.anchor.offset, to.node, to.offset);
+        return;
+      }
+      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       for (const ev of events.length ? events : [e]) {
-        const [x, y] = at(c, ev);
+        const [x, y] = at(c, ev.clientX, ev.clientY);
         if (c.erase) {
           eraseAt(c, x, y);
           continue;
         }
         const n = c.pts.length;
         // skip points that barely moved: smaller files, smoother curves
-        if (Math.hypot(x - c.pts[n - 2], (y - c.pts[n - 1]) * c.ar) < 0.0012) continue;
+        if (Math.hypot(x - c.pts[n - 2], (y - c.pts[n - 1]) * c.ar) < 0.0009) continue;
         c.pts.push(x, y);
+        extend(c, ev.clientX, ev.clientY);
       }
-      if (c.path) c.path.setAttribute('d', strokePath(c.pts, c.ar));
     };
 
     const up = (e: PointerEvent) => {
@@ -234,7 +346,6 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
       const c = cur;
       if (!c || e.pointerId !== c.pointer) return;
       cur = null;
-      document.documentElement.classList.remove('inking-now');
       try {
         el.releasePointerCapture(e.pointerId);
       } catch {
@@ -244,11 +355,23 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
       const swallow = (k: Event) => (k.stopPropagation(), k.preventDefault());
       window.addEventListener('click', swallow, { capture: true, once: true });
       setTimeout(() => window.removeEventListener('click', swallow, true), 0);
-      if (c.erase || e.type === 'pointercancel') {
-        c.path?.remove();
+      const t = c.text;
+      if (t) {
+        if (e.type === 'pointercancel') return;
+        const sel = window.getSelection();
+        // a tap selects the word under it
+        if (!t.moved && sel) {
+          const [a, b] = wordAt(t.anchor);
+          sel.setBaseAndExtent(t.anchor.node, a, t.anchor.node, b);
+        }
+        if (sel && !sel.isCollapsed && sel.toString().trim()) h.current.onText(t.kind, markerColorId(h.current.settings().marker.color));
         return;
       }
-      const stroke: InkStroke = {
+      if (c.erase || e.type === 'pointercancel') {
+        c.canvas?.remove();
+        return;
+      }
+      h.current.onStroke({
         id: Date.now().toString(36) + (nextId++).toString(36),
         page: c.page,
         tool: c.mode,
@@ -256,21 +379,29 @@ export function useInk(root: RefObject<HTMLElement | null>, enabled: boolean, ha
         width: c.width,
         pts: c.pts.map((v) => +v.toFixed(4)),
         createdAt: Date.now(),
-      };
-      h.current.onStroke(stroke);
-      // React draws the saved stroke; drop the live one once it has
-      const p = c.path;
-      requestAnimationFrame(() => requestAnimationFrame(() => p?.remove()));
+      });
+      // the page draws the saved stroke; drop the live canvas once it has (or soon, if the window is hidden)
+      const canvas = c.canvas;
+      if (canvas) {
+        let gone = false;
+        const drop = () => {
+          if (gone) return;
+          gone = true;
+          canvas.remove();
+        };
+        requestAnimationFrame(() => requestAnimationFrame(drop));
+        setTimeout(drop, 250);
+      }
     };
 
     el.addEventListener('pointerdown', down, true);
-    el.addEventListener('pointermove', move);
+    el.addEventListener(moveEvent, move);
     el.addEventListener('pointerup', up);
     el.addEventListener('pointercancel', up);
     return () => {
       cancel();
       el.removeEventListener('pointerdown', down, true);
-      el.removeEventListener('pointermove', move);
+      el.removeEventListener(moveEvent, move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
     };

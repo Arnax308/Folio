@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Bookmark, BookOpen, Check, Ellipsis, FileDown, NotebookText, Search, ChevronLeft, ChevronRight, PanelLeft, RotateCcw, RotateCw, StickyNote, ZoomIn, ZoomOut, Maximize2, ScanLine, BookText, Hand,
+  ArrowLeft, Bookmark, BookOpen, Check, Ellipsis, FileDown, NotebookText, Search, ChevronLeft, ChevronRight, PanelLeft, RotateCcw, RotateCw, StickyNote, ZoomIn, ZoomOut, Maximize2, ScanLine, Hand,
   PenTool, NotebookPen, Crop,
 } from 'lucide-react';
 import { loadInkSettings, saveInkSettings, useInk, type InkSettings } from '../../lib/ink';
 import { cropFor, detectTrim } from '../../lib/trim';
 import { isLookupable } from '../../lib/dictionary';
 import { openDictionary } from '../ui/Dictionary';
+import { openExplain } from '../ui/Explain';
+import { pdfContext } from '../../lib/ai';
 import { InkBar } from './InkBar';
 import { Notebook, QUOTE_MIME, quoteMarkdown, type NotebookHandle } from './Notebook';
 import { PAGE_REQUEST, takePendingPage } from '../../lib/appState';
@@ -29,8 +31,6 @@ import { download, PopoverButton, toast } from '../ui/ui';
 import { PageView, type PageSize } from './PageView';
 import { Sidebar, type SideTab } from './Sidebar';
 import { HighlightPopover, highlightsToMarkdown, NotesPanel, SelectionToolbar } from './Annotations';
-import { ConvertDialog, ProgressRing } from './ConvertDialog';
-import { isActive, loadConvertJob, pagesDone, pagesToDo, useConvertJob } from '../../lib/convert/job';
 
 type Zoom = number | 'fit-width' | 'fit-page';
 const STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
@@ -616,6 +616,8 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
     });
   }, [applyInk]);
 
+  const createRef = useRef(createHighlight);
+  createRef.current = createHighlight;
   useInk(scroller, inking && !!doc, {
     settings: () => inkSettingsRef.current,
     stylus: () => stylus.current,
@@ -640,6 +642,11 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
       if (!removed.length) return;
       applyInk([], removed);
       record({ added: [], removed });
+    },
+    // Select: show the usual bar for the selection. Highlighter over text: an ordinary highlight.
+    onText: (kind, color) => {
+      checkSelection();
+      if (kind === 'highlight') createRef.current(color);
     },
   });
   const toggleInk = useCallback(() => {
@@ -989,11 +996,29 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
     dropSelection();
     toast('Quoted in your notebook');
   };
+  // where a selection is, for the AI: this book, this page, and the text around it
+  const sourceOf = (r: Range | null, text: string) => {
+    const page = r ? pageOfRange(r) : currentRef.current;
+    const d = docRef.current;
+    return {
+      doc: { id, name: meta?.name ?? 'this PDF', kind: 'pdf' as const },
+      page,
+      context: () => (d ? pdfContext(d, page, text) : Promise.resolve('')),
+    };
+  };
   const defineSelection = () => {
     const text = window.getSelection()?.toString() ?? '';
-    const rect = selRange.current?.getBoundingClientRect() ?? null;
+    const r = selRange.current;
+    const rect = r?.getBoundingClientRect() ?? null;
+    const source = sourceOf(r, text);
     dropSelection();
-    openDictionary(text, rect);
+    openDictionary(text, rect, source);
+  };
+  const explainSelection = () => {
+    const text = window.getSelection()?.toString() ?? '';
+    const source = sourceOf(selRange.current, text);
+    dropSelection();
+    if (text.trim()) openExplain({ ...source, passage: text });
   };
   // dragging selected text out of the book carries a linked quote (the notebook turns it into one)
   const onDragStart = (e: React.DragEvent) => {
@@ -1027,31 +1052,6 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
     });
   };
 
-  /* -------------------------- Reading edition -------------------------- */
-  const job = useConvertJob(id);
-  const [convertOpen, setConvertOpen] = useState(false);
-  useEffect(() => {
-    loadConvertJob(id);
-  }, [id]);
-  const converting = isActive(job);
-  const convertFrac = job && converting ? pagesDone(job) / Math.max(1, pagesToDo(job)) : 0;
-  const editionId = job?.status === 'done' ? job.editionId : meta?.editionId;
-  // when a conversion finishes while you're here, say so
-  const prevStatus = useRef(job?.status);
-  useEffect(() => {
-    if (prevStatus.current && prevStatus.current !== 'done' && job?.status === 'done' && !convertOpen) toast('Your reading edition is ready');
-    prevStatus.current = job?.status;
-  }, [job?.status, convertOpen]);
-  const openEdition = useCallback(
-    async (eid: string) => {
-      if (await getDoc(eid)) return go({ view: 'md', id: eid });
-      // the edition was removed from the library
-      setMeta(await patchDoc(id, { editionId: undefined }) ?? null);
-      setConvertOpen(true);
-    },
-    [go, id],
-  );
-
   /* -------------------------- Command palette -------------------------- */
   const pageTotal = sizes.length;
   const paletteProvider = useCallback(
@@ -1065,14 +1065,10 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
       [...bookmarks].sort((a, b) => a - b).forEach((b) => items.push({ id: 'pdf-bm-' + b, title: `Bookmark: page ${b}`, group, keywords: 'bookmarks', run: () => goTo(b) }));
       items.push(
         { id: 'pdf-bm-toggle', title: bookmarks.includes(current) ? 'Remove bookmark from this page' : 'Bookmark this page', hint: 'B', group, run: () => toggleBookmark(current) },
-        ...(notesHere.length ? [{ id: 'pdf-notes-peek', title: 'Show the notes for this page', hint: 'F', group, keywords: 'endnotes references footnotes', run: () => setNotesPeekOpen(true) }] : []),
+        ...(notesHere.length ? [{ id: 'pdf-notes-peek', title: 'Show the endnotes for this page', hint: 'F', group, keywords: 'endnotes references footnotes', run: () => setNotesPeekOpen(true) }] : []),
         { id: 'pdf-search', title: 'Search in this PDF', hint: 'Ctrl F', group, keywords: 'find', run: () => (setLeftOpen(true), setSideTab('search'), setSearchFocus((x) => x + 1)) },
         { id: 'pdf-notes', title: 'Show or hide notes', hint: 'N', group, keywords: 'highlights panel', run: () => setRightOpen((o) => !o) },
         { id: 'pdf-export', title: 'Export PDF with highlights', group, keywords: 'save annotations download', run: exportPdf },
-        ...(editionId && !converting
-          ? [{ id: 'pdf-edition-open', title: 'Open the reading edition', group, keywords: 'reflow ebook text convert', run: () => openEdition(editionId) }]
-          : []),
-        { id: 'pdf-edition', title: converting ? 'Reading edition: show progress' : editionId ? 'Make the reading edition again' : 'Make a reading edition', group, keywords: 'convert reflow ebook text ocr groq notes links', run: () => setConvertOpen(true) },
         { id: 'pdf-rotate', title: 'Rotate pages clockwise', hint: 'R', group, run: () => rotateAll(90) },
         { id: 'pdf-hand', title: hand ? 'Turn off the hand tool' : 'Hand tool: drag to move around', hint: 'G', group, keywords: 'pan grab drag move scroll', run: () => setHand((v) => !v) },
         { id: 'pdf-ink', title: inking ? 'Stop drawing' : 'Draw with the pen', hint: 'P', group, keywords: 'pen ink handwriting annotate stylus marker highlighter draw write', run: toggleInk },
@@ -1081,7 +1077,7 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
       );
       return items;
     },
-    [pageTotal, bookmarks, current, goTo, toggleBookmark, exportPdf, rotateAll, notesHere.length, editionId, converting, openEdition, hand, inking, toggleInk, nbOpen, settings.pdfTrim],
+    [pageTotal, bookmarks, current, goTo, toggleBookmark, exportPdf, rotateAll, notesHere.length, hand, inking, toggleInk, nbOpen, settings.pdfTrim],
   );
   usePaletteProvider('pdf', paletteProvider);
 
@@ -1093,9 +1089,14 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
   return (
     <div
       className={`reader pdf-reader filter-${settings.pageFilter}${chromeHidden ? ' chrome-hidden' : ''}${hand && !touch && !inking ? ' hand-mode' : ''}${
-        inking ? ' inking' + (inkSettings.mode === 'eraser' ? ' ink-eraser' : '') : ''
+        inking
+          ? ' inking' +
+            (inkSettings.mode === 'eraser' ? ' ink-eraser' : '') +
+            (inkSettings.mode === 'select' || inkSettings.mode === 'marker' ? ' ink-text' : '') +
+            (inkSettings.mode === 'marker' ? ' ink-hl' : '')
+          : ''
       }`}
-      style={{ ['--nb-w' as string]: nbOpen && meta ? nbWidth + 'px' : '0px' }}
+      style={{ ['--nb-w' as string]: nbOpen && meta ? nbWidth + 'px' : '0px', ['--hl-sel' as string]: inkSettings.marker.color }}
     >
       <header className="reader-bar">
         <div className="bar-left">
@@ -1202,15 +1203,6 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
           >
             <Bookmark size={17} fill={bookmarks.includes(current) ? 'currentColor' : 'none'} />
           </button>
-          <button
-            className={'icon-btn convert-btn' + (converting ? ' busy' : '')}
-            data-tip={converting ? `Reading edition · ${Math.round(convertFrac * 100)}%` : editionId ? 'Reading edition' : 'Make a reading edition'}
-            aria-label="Reading edition"
-            onClick={() => (editionId && !converting && job?.status !== 'error' && job?.status !== 'paused' ? openEdition(editionId) : setConvertOpen(true))}
-            onContextMenu={(e) => (e.preventDefault(), setConvertOpen(true))}
-          >
-            {converting ? <ProgressRing frac={convertFrac} /> : <BookText size={17} />}
-          </button>
           <DisplayMenu mode="pdf" />
           <button className={'icon-btn' + (rightOpen ? ' active' : '')} data-tip="Notes  N" aria-label="Toggle notes" onClick={() => setRightOpen((o) => !o)}>
             <StickyNote size={17} />
@@ -1252,9 +1244,6 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
                   </button>
                   <button className="menu-item" onClick={() => (close(), exportPdf())}>
                     <FileDown size={16} /> Export PDF with highlights
-                  </button>
-                  <button className="menu-item" onClick={() => (close(), setConvertOpen(true))}>
-                    <BookText size={16} /> {converting ? 'Reading edition · ' + Math.round(convertFrac * 100) + '%' : editionId ? 'Reading edition…' : 'Make a reading edition'}
                   </button>
                 </>
               )}
@@ -1424,8 +1413,8 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
       )}
 
       {notesHere.length > 0 && !notesPeekOpen && !chromeHidden && (
-        <button className="notes-chip" onClick={() => setNotesPeekOpen(true)} aria-label="Show the notes for this page">
-          <NotebookText size={15} /> Notes <span className="kbd">F</span>
+        <button className="notes-chip" onClick={() => setNotesPeekOpen(true)} aria-label="Show the endnotes for this page">
+          <NotebookText size={15} /> Endnotes <span className="kbd">F</span>
         </button>
       )}
       {doc && notesPeekOpen && notesHere.length > 0 && notesIndex && (
@@ -1445,13 +1434,14 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
         <BackChip label={`Back to page ${backStack[backStack.length - 1]}`} onBack={goBack} onDismiss={() => setBackStack([])} />
       )}
 
-      {chromeHidden && numPages > 0 && (
+      {/* (the two-page view shows its own page numbers) */}
+      {chromeHidden && numPages > 0 && !spread && (
         <div className="float-page">
           {current} <span>of {numPages}</span>
         </div>
       )}
 
-      {sel && !inking && <SelectionToolbar
+      {sel && (!inking || inkSettings.mode === 'select') && <SelectionToolbar
         below={touch}
         rect={sel}
         lastColor={lastColor}
@@ -1459,20 +1449,12 @@ export default function PdfReader({ id, go }: { id: string; go: (r: Route) => vo
         onNote={() => createHighlight(lastColor, true)}
         onQuote={canQuote ? quoteSelection : undefined}
         onDefine={isLookupable(window.getSelection()?.toString() ?? '') ? defineSelection : undefined}
+        onExplain={isLookupable(window.getSelection()?.toString() ?? '') ? undefined : explainSelection}
         onCopy={() => {
         navigator.clipboard.writeText(window.getSelection()?.toString() ?? '');
         toast('Copied');
       }} />}
 
-      {convertOpen && (
-        <ConvertDialog
-          pdfId={id}
-          pages={numPages || meta?.pageCount || 0}
-          job={job}
-          onOpenEdition={(eid) => (setConvertOpen(false), openEdition(eid))}
-          onClose={() => setConvertOpen(false)}
-        />
-      )}
 
       {pop && popHl && (
         <HighlightPopover

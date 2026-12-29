@@ -14,6 +14,8 @@ import { DisplayMenu } from '../ui/DisplayMenu';
 import { download, toast } from '../ui/ui';
 import { HighlightPopover, highlightsToMarkdown, NotesPanel, SelectionToolbar } from '../pdf/Annotations';
 import { openDictionary } from '../ui/Dictionary';
+import { openExplain } from '../ui/Explain';
+import { around } from '../../lib/ai';
 import { isLookupable } from '../../lib/dictionary';
 import { MarkdownView } from './MarkdownView';
 import { BackChip } from '../pdf/RefUI';
@@ -209,14 +211,32 @@ export default function MdReader({ id, go }: { id: string; go: (r: Route) => voi
     };
   }, [clearSel, checkSelection, touch]);
 
+  // where a selection is, for the AI: this document and the text around the passage
+  const sourceOf = useCallback(
+    (text: string) => {
+      const all = article.current?.innerText ?? '';
+      return {
+        doc: { id, name: meta?.name ?? 'this document', kind: 'md' as const },
+        context: () => Promise.resolve(around(all, text)),
+      };
+    },
+    [id, meta?.name],
+  );
   const defineSelection = useCallback(() => {
     const s = window.getSelection();
     const text = s?.toString() ?? '';
     const rect = selRange.current?.getBoundingClientRect() ?? null;
     s?.removeAllRanges();
     clearSel();
-    openDictionary(text, rect);
-  }, [clearSel]);
+    openDictionary(text, rect, sourceOf(text));
+  }, [clearSel, sourceOf]);
+  const explainSelection = useCallback(() => {
+    const s = window.getSelection();
+    const text = s?.toString() ?? '';
+    s?.removeAllRanges();
+    clearSel();
+    if (text.trim()) openExplain({ ...sourceOf(text), passage: text });
+  }, [clearSel, sourceOf]);
 
   // Opening a drawer brings the toolbar back.
   useEffect(() => {
@@ -460,6 +480,7 @@ export default function MdReader({ id, go }: { id: string; go: (r: Route) => voi
           onColor={(c) => createHighlight(c)}
           onNote={() => createHighlight(lastColor, true)}
           onDefine={isLookupable(window.getSelection()?.toString() ?? '') ? defineSelection : undefined}
+          onExplain={isLookupable(window.getSelection()?.toString() ?? '') ? undefined : explainSelection}
           onCopy={() => {
             navigator.clipboard.writeText(window.getSelection()?.toString() ?? '');
             toast('Copied');

@@ -17,6 +17,7 @@ export interface DocMeta {
   editionId?: string; // PDF: its converted reading edition (a Markdown document)
   sourcePdf?: string; // reading edition: the PDF it was made from
   notebookId?: string; // PDF: the Markdown note written beside it
+  explainId?: string; // the Markdown note that keeps "Explain" conversations about this document
 }
 
 export interface NRect { x: number; y: number; w: number; h: number } // normalised 0..1, unrotated page space
